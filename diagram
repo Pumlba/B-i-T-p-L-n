@@ -1,0 +1,298 @@
+
+/*
+  ESP32 FIRE & GAS WARNING SYSTEM
+  MQ-2 + NTC + OLED + LED + BUZZER
+*/
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <math.h>
+
+// PIN CONFIGURATION
+#define GAS_AO_PIN 34
+#define GAS_DO_PIN 19
+#define NTC_PIN 35
+#define BUTTON_PIN 18
+
+#define RED_LED_PIN 26
+#define GREEN_LED_PIN 27
+#define BUZZER_PIN 25
+
+#define OLED_SDA 21
+#define OLED_SCL 22
+
+// SYSTEM PARAMETERS
+#define GAS_ADC_WARNING 1800
+#define TEMP_WARNING_C 55.0
+
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+
+Adafruit_SSD1306 display(
+  SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1
+);
+
+// NTC PARAMETERS
+const float NTC_R_FIXED = 10000.0;
+const float NTC_R_NOMINAL = 10000.0;
+const float NTC_T_NOMINAL = 298.15;
+const float NTC_BETA = 3950.0;
+
+// SYSTEM STATES
+enum AlarmState {
+  STATE_SAFE,
+  STATE_GAS_WARNING,
+  STATE_OVERHEAT,
+  STATE_CRITICAL
+};
+
+AlarmState currentState = STATE_SAFE;
+
+bool silentMode = false;
+
+int gasADC = 0;
+int ntcADC = 0;
+
+bool gasDigitalAlarm = false;
+float temperatureC = 0;
+
+unsigned long lastSampleMs = 0;
+unsigned long lastDisplayMs = 0;
+unsigned long lastButtonMs = 0;
+
+const unsigned long SAMPLE_INTERVAL = 250;
+const unsigned long DISPLAY_INTERVAL = 500;
+const unsigned long DEBOUNCE_INTERVAL = 250;
+
+// READ NTC SENSOR
+float readNtcTemperature() {
+  ntcADC = analogRead(NTC_PIN);
+
+  if (ntcADC <= 0 || ntcADC >= 4095) {
+    return -999.0;
+  }
+
+  // Voltage divider:
+  // 3.3V -> Fixed resistor -> ADC -> NTC -> GND
+  float resistance =
+    NTC_R_FIXED * ((4095.0 / ntcADC) - 1.0);
+
+  float temperatureK =
+    1.0 / (
+      (1.0 / NTC_T_NOMINAL) +
+      (log(resistance / NTC_R_NOMINAL) / NTC_BETA)
+    );
+
+  return temperatureK - 273.15;
+}
+
+// READ SENSORS
+void readSensors() {
+  gasADC = analogRead(GAS_AO_PIN);
+
+  gasDigitalAlarm =
+    (digitalRead(GAS_DO_PIN) == LOW);
+
+  temperatureC = readNtcTemperature();
+}
+
+// PROCESS SENSOR DATA
+void evaluateSystemState() {
+  bool gasDetected =
+    gasDigitalAlarm || gasADC >= GAS_ADC_WARNING;
+
+  bool highTemperature =
+    temperatureC >= TEMP_WARNING_C;
+
+  if (gasDetected && highTemperature) {
+    currentState = STATE_CRITICAL;
+  }
+  else if (highTemperature) {
+    currentState = STATE_OVERHEAT;
+  }
+  else if (gasDetected) {
+    currentState = STATE_GAS_WARNING;
+  }
+  else {
+    currentState = STATE_SAFE;
+  }
+}
+
+// GET STATUS TEXT
+const char* getStateText() {
+  switch (currentState) {
+    case STATE_GAS_WARNING:
+      return "GAS WARNING";
+
+    case STATE_OVERHEAT:
+      return "HIGH TEMP";
+
+    case STATE_CRITICAL:
+      return "CRITICAL!";
+
+    default:
+      return "SAFE";
+  }
+}
+
+// CONTROL OUTPUT DEVICES
+void updateOutputs() {
+  bool danger = currentState != STATE_SAFE;
+
+  digitalWrite(GREEN_LED_PIN, danger ? LOW : HIGH);
+  digitalWrite(RED_LED_PIN, danger ? HIGH : LOW);
+
+  if (danger && !silentMode) {
+    int frequency =
+      currentState == STATE_CRITICAL ? 2600 : 1800;
+
+    tone(BUZZER_PIN, frequency);
+  }
+  else {
+    noTone(BUZZER_PIN);
+  }
+}
+
+// UPDATE OLED DISPLAY
+void updateDisplay() {
+  display.clearDisplay();
+
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+
+  display.setCursor(0, 0);
+  display.println("FIRE & GAS MONITOR");
+
+  display.drawLine(0, 10, 127, 10, SSD1306_WHITE);
+
+  display.setCursor(0, 16);
+  display.print("Gas ADC: ");
+  display.println(gasADC);
+
+  display.setCursor(0, 28);
+  display.print("Temp: ");
+
+  if (temperatureC <= -999.0) {
+    display.println("SENSOR ERROR");
+  } else {
+    display.print(temperatureC, 1);
+    display.println(" C");
+  }
+
+  display.setCursor(0, 41);
+  display.print("Status: ");
+  display.println(getStateText());
+
+  display.setCursor(0, 54);
+  display.print("Mode: ");
+  display.println(silentMode ? "SILENT" : "AUTO");
+
+  display.display();
+}
+
+// BUTTON HANDLING
+void handleButton() {
+  if (digitalRead(BUTTON_PIN) == LOW &&
+      millis() - lastButtonMs >= DEBOUNCE_INTERVAL) {
+
+    silentMode = !silentMode;
+    lastButtonMs = millis();
+
+    Serial.println(
+      silentMode ? "SILENT MODE" : "AUTO MODE"
+    );
+
+    updateOutputs();
+  }
+}
+
+// SERIAL MONITOR
+void printSerialStatus() {
+  Serial.print("Gas ADC: ");
+  Serial.print(gasADC);
+
+  Serial.print(" | Gas alarm: ");
+  Serial.print(gasDigitalAlarm ? "YES" : "NO");
+
+  Serial.print(" | NTC ADC: ");
+  Serial.print(ntcADC);
+
+  Serial.print(" | Temperature: ");
+  Serial.print(temperatureC, 1);
+
+  Serial.print(" C | State: ");
+  Serial.print(getStateText());
+
+  Serial.print(" | Mode: ");
+  Serial.println(silentMode ? "SILENT" : "AUTO");
+}
+
+// SETUP
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(GAS_AO_PIN, INPUT);
+  pinMode(GAS_DO_PIN, INPUT);
+  pinMode(NTC_PIN, INPUT);
+
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+
+  pinMode(RED_LED_PIN, OUTPUT);
+  pinMode(GREEN_LED_PIN, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+
+  analogReadResolution(12);
+
+  digitalWrite(RED_LED_PIN, LOW);
+  digitalWrite(GREEN_LED_PIN, HIGH);
+
+  Wire.begin(OLED_SDA, OLED_SCL);
+
+  if (!display.begin(
+    SSD1306_SWITCHCAPVCC, 0x3C
+  )) {
+    Serial.println("OLED ERROR");
+
+    while (true) {
+      delay(1000);
+    }
+  }
+
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setCursor(0, 15);
+  display.println("FIRE & GAS ALARM");
+  display.setCursor(0, 32);
+  display.println("System starting...");
+  display.display();
+
+  Serial.println("ESP32 FIRE & GAS SYSTEM");
+  Serial.println("UART: 115200 baud");
+
+  delay(1000);
+}
+
+// MAIN LOOP
+void loop() {
+  handleButton();
+
+  unsigned long now = millis();
+
+  if (now - lastSampleMs >= SAMPLE_INTERVAL) {
+    lastSampleMs = now;
+
+    readSensors();
+    evaluateSystemState();
+    updateOutputs();
+    printSerialStatus();
+  }
+
+  if (now - lastDisplayMs >= DISPLAY_INTERVAL) {
+    lastDisplayMs = now;
+
+    updateDisplay();
+  }
+}
